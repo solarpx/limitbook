@@ -1194,7 +1194,10 @@ mod tests {
             state % below
         };
 
-        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (maker_bps, taker_bps) = (dec!(1.75), dec!(5.25));
+        let fees = FeeSchedule::new(maker_bps, taker_bps).unwrap();
+        let mut book = OrderBook::with_fees(dec!(0.01), fees).unwrap();
+        let mut total_fees = Decimal::ZERO;
         let mut open: HashMap<OrderId, Decimal> = HashMap::new(); // Unfilled size by id
 
         for _ in 0..5_000 {
@@ -1232,6 +1235,17 @@ mod tests {
                 }
             };
 
+            // Fees match a separate calculation, and the running total matches the fills
+            for fill in &fills {
+                for (fee, bps) in [(fill.maker_fee, maker_bps), (fill.taker_fee, taker_bps)] {
+                    let exact = fill.price * fill.quantity * bps / dec!(10_000);
+                    assert!(fee >= exact && fee - exact < dec!(0.00000001));
+                    assert!(fee.scale() <= 8);
+                    total_fees += fee;
+                }
+            }
+            assert_eq!(book.fees_collected(), total_fees);
+
             // No maker ever fills for more than it has left
             for fill in &fills {
                 let left = open.get_mut(&fill.maker_order_id).unwrap();
@@ -1244,6 +1258,7 @@ mod tests {
             assert_eq!(open.len(), book.order_lookup.len());
             assert_consistent(&book);
         }
+        assert!(total_fees > Decimal::ZERO);
     }
 
     #[test]
