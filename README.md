@@ -17,6 +17,7 @@ The project uses standard Rust tooling. All dependencies are managed through Car
   - `BTreeMap` for ordered price levels
   - `VecDeque` for time priority within price levels
   - `HashMap` for O(1) lookup of an order's side and price level
+- **Maker/Taker Fees**: Optional fixed rates per book, reported on every fill
 - **Volume Tracking**: Maintained at both tick and book level for quick liquidity checks
 - **Clean API**: Simple interface for adding and canceling orders
 
@@ -65,6 +66,32 @@ Invalid orders return an error and leave the book unchanged:
 - **Quantities** must be positive, with at most 8 decimal places (`MAX_QUANTITY_DECIMALS`).
 - **Each side** of the book can hold a volume of at most 10^20 (`MAX_SIDE_VOLUME`). Together with the limit on decimal places, this keeps all volume arithmetic exact.
 - **Market orders** must be covered in full by the resting volume.
+- **Fees**, on a book that charges them, must be small enough to work out exactly. Only extreme prices or sizes are affected.
+
+### Fees
+
+`OrderBook::new` charges nothing. `OrderBook::with_fees` sets maker and taker rates in basis points (1 bps = 0.01%), which stay fixed for the life of the book:
+
+```rust
+use limitbook::{FeeSchedule, OrderBook, OrderSide};
+use rust_decimal_macros::dec;
+
+// Maker 2 bps, taker 5 bps
+let fees = FeeSchedule::new(dec!(2), dec!(5)).unwrap();
+let mut book = OrderBook::with_fees(dec!(0.01), fees).unwrap();
+
+book.add_limit_order(OrderSide::Sell, dec!(100), dec!(10)).unwrap();
+let fills = book.execute_market_order(OrderSide::Buy, dec!(10)).unwrap();
+
+assert_eq!(fills[0].maker_fee, dec!(0.20)); // Owed by the resting order
+assert_eq!(fills[0].taker_fee, dec!(0.50)); // Owed by the incoming order
+assert_eq!(book.fees_collected(), dec!(0.70)); // Running total for the book
+```
+
+- A fee is price × quantity × rate, in the quote currency.
+- Each fill's fees are rounded up to 8 decimal places.
+- Rates must be at least 0 and below 10,000 bps, with at most 4 decimal places. There are no rebates.
+- The book holds no accounts or balances. It reports what each order owes, and collecting it is up to the caller.
 
 ## Design Decisions
 
@@ -144,8 +171,9 @@ Comprehensive test suite covering:
 - Partial fills and order cleanup
 - Rejected prices and quantities
 - Exact volumes at the quantity limits
+- Fee rates, rounding and totals
 - Book invariants after each of 5,000 random operations
-- The usage example in this README
+- The examples in this README
 
 ## Benchmarks
 
@@ -164,6 +192,7 @@ This section describes the benchmarks and performance characteristics of the ord
 3. **Market Order**
    - Executing market orders
    - Each order fills against five resting orders
+   - Measured without fees and with maker and taker fees
 
 4. **Cancel Order**
    - Canceling from the middle of a price level, the slowest position
@@ -195,10 +224,11 @@ Measured on an Apple M2, as criterion's estimate and its confidence interval:
 
 | Operation | Time | Interval |
 |---|---|---|
-| Limit order, no cross | ~207 ns | 175-244 ns |
-| Limit order, one fill | ~203 ns | 158-250 ns |
-| Market order, five fills | ~378 ns | 348-429 ns |
-| Cancel, 10 orders at the level | ~109 ns | 107-111 ns |
-| Cancel, 1,000 orders at the level | ~456 ns | 446-467 ns |
+| Limit order, no cross | ~144 ns | 140-149 ns |
+| Limit order, one fill | ~183 ns | 169-199 ns |
+| Market order, five fills | ~423 ns | 415-431 ns |
+| Market order, five fills, with fees | ~765 ns | 751-781 ns |
+| Cancel, 10 orders at the level | ~107 ns | 105-109 ns |
+| Cancel, 1,000 orders at the level | ~433 ns | 427-440 ns |
 
 These come from short runs (3 seconds each), so treat them as approximate. Real-world performance varies with order book depth, market conditions and system load.
