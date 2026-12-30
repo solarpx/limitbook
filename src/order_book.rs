@@ -435,7 +435,11 @@ impl OrderBook {
         side: OrderSide,
         quantity: Decimal,
     ) -> eyre::Result<Vec<Fill>> {
-        // Quick liquidity check first
+        if quantity <= Decimal::ZERO {
+            return Err(eyre::eyre!("Quantity must be positive"));
+        }
+
+        // Quick liquidity check
         let available = match side {
             OrderSide::Buy => self.total_ask_volume,
             OrderSide::Sell => self.total_bid_volume,
@@ -893,5 +897,20 @@ mod tests {
 
         assert_eq!(book.spread(), Some(dec!(0.01)));
         assert_eq!(book.order_lookup.len(), 2);
+    }
+
+    #[test]
+    fn test_market_order_rejects_non_positive_quantity() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+            .unwrap();
+        let next_id = book.next_id;
+
+        for quantity in [dec!(0), dec!(-5)] {
+            assert!(book.execute_market_order(OrderSide::Buy, quantity).is_err());
+        }
+
+        assert_eq!(book.next_id, next_id);
+        assert_eq!(book.total_ask_volume, dec!(1));
     }
 }
