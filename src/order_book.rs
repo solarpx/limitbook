@@ -114,13 +114,17 @@ impl OrderBook {
     ///
     /// # Arguments
     /// * `order_side` - Buy or Sell
-    /// * `price` - Limit price for the order
+    /// * `price` - Limit price for the order; must be a positive multiple of the tick size
     /// * `quantity` - Size of the order
     ///
     /// # Returns
     /// Returns a tuple of:
     /// * `OrderId` - Unique identifier for the order (always generated, even for immediate fills)
     /// * `Vec<Fill>` - Any fills that occurred during matching
+    ///
+    /// # Errors
+    /// Returns an error, leaving the book unchanged, if the price is not a positive
+    /// multiple of the tick size or the quantity is invalid.
     ///
     /// # Matching Behavior
     /// 1. For Buy Orders:
@@ -865,5 +869,29 @@ mod tests {
         assert_eq!(book.best_ask_volume(), Some(dec!(1)));
         assert!(book.order_lookup.contains_key(&sell_id));
         assert_eq!(book.next_id, next_id);
+    }
+
+    #[test]
+    fn test_off_tick_orders_are_rejected() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100.01), dec!(1))
+            .unwrap();
+        book.add_limit_order(OrderSide::Buy, dec!(100.00), dec!(1))
+            .unwrap();
+
+        // Rounding these used to lock the book: best bid equal to best ask
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100.006), dec!(1))
+            .is_err());
+        assert!(book
+            .add_limit_order(OrderSide::Sell, dec!(100.004), dec!(1))
+            .is_err());
+        // Off-tick prices are rejected even when they would cross
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100.015), dec!(1))
+            .is_err());
+
+        assert_eq!(book.spread(), Some(dec!(0.01)));
+        assert_eq!(book.order_lookup.len(), 2);
     }
 }
