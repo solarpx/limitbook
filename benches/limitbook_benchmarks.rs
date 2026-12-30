@@ -77,6 +77,27 @@ fn benchmark_limit_order_with_cross(c: &mut Criterion) {
     });
 }
 
+fn benchmark_limit_order_with_cross_and_fees(c: &mut Criterion) {
+    let fees = FeeSchedule::new(dec!(2), dec!(5)).expect("invalid fee rates");
+    c.bench_function("add_limit_order_with_cross_and_fees", |b| {
+        b.iter_batched_ref(
+            || setup_book_with_fees(100, 10, fees),
+            |book| {
+                let (id, fills) = book
+                    .add_limit_order(
+                        black_box(OrderSide::Buy),
+                        black_box(dec!(100.02)), // Will cross
+                        black_box(dec!(1.0)),
+                    )
+                    .expect("invalid order");
+                assert_eq!(fills.len(), 1);
+                (id, fills)
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
 fn benchmark_market_order(c: &mut Criterion) {
     c.bench_function("execute_market_order_5_fills", |b| {
         b.iter_batched_ref(
@@ -126,6 +147,7 @@ criterion_group!(
     benches,
     benchmark_limit_order_no_cross,
     benchmark_limit_order_with_cross,
+    benchmark_limit_order_with_cross_and_fees,
     benchmark_market_order,
     benchmark_market_order_with_fees,
     benchmark_cancel_order

@@ -188,6 +188,7 @@ This section describes the benchmarks and performance characteristics of the ord
 2. **Limit Order (With Cross)**
    - Adding a limit order that crosses the book
    - Tests matching engine performance
+   - Measured without fees and with maker and taker fees
 
 3. **Market Order**
    - Executing market orders
@@ -225,7 +226,8 @@ Measured on an Apple M2, as criterion's estimate and its confidence interval:
 | Operation | Time | Interval |
 |---|---|---|
 | Limit order, no cross | ~144 ns | 140-149 ns |
-| Limit order, one fill | ~183 ns | 169-199 ns |
+| Limit order, one fill | ~150 ns | 144-158 ns |
+| Limit order, one fill, with fees | ~319 ns | 312-326 ns |
 | Market order, five fills | ~423 ns | 415-431 ns |
 | Market order, five fills, with fees | ~765 ns | 751-781 ns |
 | Cancel, 10 orders at the level | ~107 ns | 105-109 ns |
