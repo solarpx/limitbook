@@ -57,7 +57,11 @@ impl Orders {
     }
 
     fn remove_order(&mut self, order_id: OrderId) -> eyre::Result<Order> {
-        if let Some(pos) = self.orders.iter().position(|order| order.id == order_id) {
+        // Ids only go up and orders join at the back, so the queue is sorted by id
+        if let Ok(pos) = self
+            .orders
+            .binary_search_by_key(&order_id, |order| order.id)
+        {
             let order = self.orders.remove(pos).unwrap();
             self.total_volume -= order.quantity;
             self.order_count -= 1;
@@ -75,7 +79,9 @@ impl Orders {
 ///
 /// # Performance
 /// - Price levels: O(log n) lookup using BTreeMap
-/// - Order lookup: O(1) using HashMap
+/// - Order lookup: O(1) to the price level using HashMap
+/// - Cancel: O(log k) search in a level of k orders, then a shift of the shorter part
+///   of its queue
 /// - Time priority: O(1) using VecDeque
 /// - Volume tracking: O(1) using cached totals
 ///
@@ -994,5 +1000,31 @@ mod tests {
         assert!(book
             .add_limit_order(OrderSide::Buy, dec!(100), dec!(1.0000000000))
             .is_ok());
+    }
+
+    #[test]
+    fn test_cancel_anywhere_in_a_level() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        // Bids in between leave gaps in the ids of the ask level
+        let mut ids = Vec::new();
+        for _ in 0..7 {
+            let (id, _) = book
+                .add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+                .unwrap();
+            ids.push(id);
+            book.add_limit_order(OrderSide::Buy, dec!(99), dec!(1))
+                .unwrap();
+        }
+
+        // Front, middle and back
+        for id in [ids[0], ids[3], ids[6]] {
+            book.cancel_limit_order(id).unwrap();
+            assert!(book.cancel_limit_order(id).is_err());
+        }
+
+        // The rest keep their time priority
+        let fills = book.execute_market_order(OrderSide::Buy, dec!(4)).unwrap();
+        let makers: Vec<_> = fills.iter().map(|fill| fill.maker_order_id).collect();
+        assert_eq!(makers, [ids[1], ids[2], ids[4], ids[5]]);
     }
 }
