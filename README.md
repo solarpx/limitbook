@@ -16,42 +16,55 @@ The project uses standard Rust tooling. All dependencies are managed through Car
 - **Efficient Data Structures**: 
   - `BTreeMap` for ordered price levels
   - `VecDeque` for time priority within price levels
-  - `HashMap` for O(1) order lookup
+  - `HashMap` for O(1) lookup of an order's side and price level
 - **Volume Tracking**: Maintained at both tick and book level for quick liquidity checks
 - **Clean API**: Simple interface for adding and canceling orders
 
 ## Usage
 
 ```rust
+use limitbook::{OrderBook, OrderSide};
 use rust_decimal_macros::dec;
-use orderbook::{OrderBook, OrderSide};
 
 // Create a new order book with 0.01 tick size
-let mut book = OrderBook::new(dec!(0.01));
+let mut book = OrderBook::new(dec!(0.01)).unwrap();
 
 // Add a limit sell order
-let (sell_id, _) = book.add_limit_order(
-    OrderSide::Sell,
-    dec!(100.00),  // Price
-    dec!(50),      // Quantity
-);
+let (sell_id, _) = book
+    .add_limit_order(
+        OrderSide::Sell,
+        dec!(100.00), // Price
+        dec!(50),     // Quantity
+    )
+    .unwrap();
 
 // Add a limit buy order that crosses the book
-let (buy_id, fills) = book.add_limit_order(
-    OrderSide::Buy,
-    dec!(100.00),  // Price matches -> will execute
-    dec!(25),      // Quantity
-);
+let (_buy_id, fills) = book
+    .add_limit_order(
+        OrderSide::Buy,
+        dec!(100.00), // Price matches -> will execute
+        dec!(25),     // Quantity
+    )
+    .unwrap();
+assert_eq!(fills[0].maker_order_id, sell_id);
 
 // Execute a market order
-let fills = book.execute_market_order(
-    OrderSide::Buy,
-    dec!(25),
-).unwrap();
+let fills = book.execute_market_order(OrderSide::Buy, dec!(10)).unwrap();
+assert_eq!(fills[0].quantity, dec!(10));
 
-// Cancel an order
-book.cancel_limit_order(sell_id)?;
+// Cancel what is left of the sell order
+book.cancel_limit_order(sell_id).unwrap();
+assert_eq!(book.best_ask(), None);
 ```
+
+### Valid Orders
+
+Invalid orders return an error and leave the book unchanged:
+
+- **Prices** must be a positive multiple of the tick size. Off-tick prices are rejected, never rounded.
+- **Quantities** must be positive, with at most 8 decimal places (`MAX_QUANTITY_DECIMALS`).
+- **Each side** of the book can hold a volume of at most 10^20 (`MAX_SIDE_VOLUME`). Together with the limit on decimal places, this keeps all volume arithmetic exact.
+- **Market orders** must be covered in full by the resting volume.
 
 ## Design Decisions
 
@@ -68,9 +81,8 @@ book.cancel_limit_order(sell_id)?;
    - Efficient iteration for matching
 
 3. **Order Lookup**: `HashMap<OrderId, (OrderSide, Tick)>`
-   - O(1) access for order cancellation
-   - Maintains side and price level information
-   - Enables quick order location without tree traversal
+   - O(1) access to an order's side and price level
+   - Cancelling then takes an O(log n) tree lookup, a binary search of the level's queue, and a shift of the shorter part of that queue
 
 ### Performance Considerations
 
@@ -98,11 +110,13 @@ The matching logic follows standard price-time priority:
 ### Order Matching Process
 
 1. **Limit Orders**:
+   - Validate price and quantity
    - Check for crosses against opposite side
    - Match at best available prices
    - Remaining quantity added to book
 
 2. **Market Orders**:
+   - Validate quantity
    - Quick liquidity check
    - Match against best prices until filled
    - Fail if insufficient liquidity
@@ -128,7 +142,10 @@ Comprehensive test suite covering:
 - Basic order addition and cancellation
 - Price-time priority matching
 - Partial fills and order cleanup
-- Edge cases and error conditions
+- Rejected prices and quantities
+- Exact volumes at the quantity limits
+- Book invariants after each of 5,000 random operations
+- The usage example in this README
 
 ## Benchmarks
 
@@ -146,24 +163,26 @@ This section describes the benchmarks and performance characteristics of the ord
 
 3. **Market Order**
    - Executing market orders
-   - Tests immediate execution performance
+   - Each order fills against five resting orders
 
 4. **Cancel Order**
-   - Canceling existing orders
-   - Tests order lookup and removal performance
+   - Canceling from the middle of a price level, the slowest position
+   - Measured with 10 and with 1,000 orders at that level
 
 ### Test Setup
 - Book depth: 100 price levels
 - Orders per level: 10
 - Total orders: 2000 (1000 each side)
 - Tick size: 0.01
+- The 1,000-order cancel uses a single price level per side
+- Every iteration gets a fresh book, built outside the timing
 
 ### Performance Considerations
 
 1. Data Structure Choice
    - BTreeMap for price levels: O(log n)
-   - VecDeque for order queues: O(1)
-   - HashMap for order lookup: O(1)
+   - VecDeque for order queues: O(1) at both ends
+   - HashMap for finding an order's price level: O(1)
 
 2. Memory vs Speed Trade-offs
    - Additional memory for order lookup
@@ -172,23 +191,14 @@ This section describes the benchmarks and performance characteristics of the ord
 
 ### Benchmark Results
 
-Our order book implementation achieves excellent performance:
+Measured on an Apple M2, as criterion's estimate and its confidence interval:
 
-- **Limit Orders**: 3-5 million orders/second
-  - Non-crossing: ~204ns (184-243ns range)
-  - With crossing/matching: ~290ns (213-423ns range)
-  - Matching adds some overhead as expected
+| Operation | Time | Interval |
+|---|---|---|
+| Limit order, no cross | ~207 ns | 175-244 ns |
+| Limit order, one fill | ~203 ns | 158-250 ns |
+| Market order, five fills | ~378 ns | 348-429 ns |
+| Cancel, 10 orders at the level | ~109 ns | 107-111 ns |
+| Cancel, 1,000 orders at the level | ~456 ns | 446-467 ns |
 
-- **Market Orders**: ~31ns (~30 million/second)
-  - Extremely consistent performance
-  - Fast due to immediate execution path
-  - Benefits from cached volume tracking
-
-- **Cancellations**: ~31ns (~30 million/second)
-  - O(1) lookup strategy pays off
-  - Very consistent timing
-  - Efficient cleanup of price levels
-
-These results demonstrate that our choice of data structures (BTreeMap for price levels, VecDeque for order queues, HashMap for lookups) provides an excellent balance of functionality and performance. The implementation can handle high-frequency trading scenarios while maintaining clean, safe Rust code.
-
-Note: Benchmarks run on a standard development machine. Real-world performance may vary based on market conditions, order book depth, and system load.
+These come from short runs (3 seconds each), so treat them as approximate. Real-world performance varies with order book depth, market conditions and system load.
