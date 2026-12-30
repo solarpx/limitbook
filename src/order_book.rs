@@ -1027,4 +1027,97 @@ mod tests {
         let makers: Vec<_> = fills.iter().map(|fill| fill.maker_order_id).collect();
         assert_eq!(makers, [ids[1], ids[2], ids[4], ids[5]]);
     }
+
+    // Recompute everything the book caches from the resting orders themselves
+    fn assert_consistent(book: &OrderBook) {
+        let mut resting = 0;
+        for (side, levels, total) in [
+            (OrderSide::Buy, &book.bids, book.total_bid_volume),
+            (OrderSide::Sell, &book.asks, book.total_ask_volume),
+        ] {
+            let mut side_volume = Decimal::ZERO;
+            for (tick, level) in levels {
+                let volume: Decimal = level.orders.iter().map(|order| order.quantity).sum();
+                assert!(!level.orders.is_empty());
+                assert_eq!(level.order_count, level.orders.len());
+                assert_eq!(level.total_volume, volume);
+                for order in &level.orders {
+                    assert!(order.quantity > Decimal::ZERO);
+                    let (found_side, found_tick) = &book.order_lookup[&order.id];
+                    assert_eq!(*found_side, side);
+                    assert_eq!(found_tick.level(), tick.level());
+                }
+                side_volume += volume;
+                resting += level.orders.len();
+            }
+            assert_eq!(total, side_volume);
+        }
+        assert_eq!(book.order_lookup.len(), resting);
+        if let Some(spread) = book.spread() {
+            assert!(spread > Decimal::ZERO, "book is locked or crossed");
+        }
+    }
+
+    #[test]
+    fn test_random_orders_keep_the_book_consistent() {
+        // Small fixed-seed generator (xorshift), so a failure repeats
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let mut open: HashMap<OrderId, Decimal> = HashMap::new(); // Unfilled size by id
+
+        for _ in 0..5_000 {
+            let side = if random(2) == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let quantity = Decimal::new(random(5_000) as i64 + 1, 3);
+
+            let fills = match random(10) {
+                0..=5 => {
+                    let price = Decimal::new(9_990 + random(21) as i64, 2);
+                    let (id, fills) = book.add_limit_order(side, price, quantity).unwrap();
+                    let filled: Decimal = fills.iter().map(|fill| fill.quantity).sum();
+                    for fill in &fills {
+                        match side {
+                            OrderSide::Buy => assert!(fill.price <= price),
+                            OrderSide::Sell => assert!(fill.price >= price),
+                        }
+                    }
+                    if filled < quantity {
+                        open.insert(id, quantity - filled);
+                    }
+                    fills
+                }
+                6..=7 => book
+                    .execute_market_order(side, quantity)
+                    .unwrap_or_default(),
+                _ => {
+                    let id = random(book.next_id + 1);
+                    let cancelled = book.cancel_limit_order(id).is_ok();
+                    assert_eq!(cancelled, open.remove(&id).is_some());
+                    Vec::new()
+                }
+            };
+
+            // No maker ever fills for more than it has left
+            for fill in &fills {
+                let left = open.get_mut(&fill.maker_order_id).unwrap();
+                *left -= fill.quantity;
+                assert!(*left >= Decimal::ZERO);
+                if left.is_zero() {
+                    open.remove(&fill.maker_order_id);
+                }
+            }
+            assert_eq!(open.len(), book.order_lookup.len());
+            assert_consistent(&book);
+        }
+    }
 }
