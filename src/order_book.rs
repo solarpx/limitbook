@@ -2,7 +2,37 @@ use crate::order::{Fill, Order, OrderId, OrderSide, OrderType};
 use crate::ticks::Tick;
 
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// The most decimal places an order quantity may have.
+pub const MAX_QUANTITY_DECIMALS: u32 = 8;
+
+/// The largest single quantity, and the most volume one side of the book may hold.
+///
+/// `Decimal` rounds past about 28 digits. This limit and [`MAX_QUANTITY_DECIMALS`]
+/// together keep every sum in the book exact, so cached volumes cannot drift.
+pub const MAX_SIDE_VOLUME: Decimal = dec!(100_000_000_000_000_000_000);
+
+// Check an incoming quantity and strip its trailing zeros
+fn validate_quantity(quantity: Decimal) -> eyre::Result<Decimal> {
+    if quantity <= Decimal::ZERO {
+        return Err(eyre::eyre!("Quantity must be positive"));
+    }
+
+    if quantity > MAX_SIDE_VOLUME {
+        return Err(eyre::eyre!("Quantity must be at most {MAX_SIDE_VOLUME}"));
+    }
+
+    let quantity = quantity.normalize();
+    if quantity.scale() > MAX_QUANTITY_DECIMALS {
+        return Err(eyre::eyre!(
+            "Quantity must have at most {MAX_QUANTITY_DECIMALS} decimal places"
+        ));
+    }
+
+    Ok(quantity)
+}
 
 // Orders structure with useful metadata
 pub struct Orders {
@@ -115,7 +145,8 @@ impl OrderBook {
     /// # Arguments
     /// * `order_side` - Buy or Sell
     /// * `price` - Limit price for the order; must be a positive multiple of the tick size
-    /// * `quantity` - Size of the order
+    /// * `quantity` - Size of the order; positive, with at most [`MAX_QUANTITY_DECIMALS`]
+    ///   decimal places, and its side may hold at most [`MAX_SIDE_VOLUME`]
     ///
     /// # Returns
     /// Returns a tuple of:
@@ -180,8 +211,15 @@ impl OrderBook {
             return Err(eyre::eyre!("Price must be positive"));
         }
 
-        if quantity <= Decimal::ZERO {
-            return Err(eyre::eyre!("Quantity must be positive"));
+        let quantity = validate_quantity(quantity)?;
+
+        // The whole order may have to rest, so its side needs room for all of it
+        let side_volume = match order_side {
+            OrderSide::Buy => self.total_bid_volume,
+            OrderSide::Sell => self.total_ask_volume,
+        };
+        if side_volume + quantity > MAX_SIDE_VOLUME {
+            return Err(eyre::eyre!("Order would exceed the maximum side volume"));
         }
 
         // Build the tick before touching the book, so a bad price changes nothing
@@ -435,9 +473,7 @@ impl OrderBook {
         side: OrderSide,
         quantity: Decimal,
     ) -> eyre::Result<Vec<Fill>> {
-        if quantity <= Decimal::ZERO {
-            return Err(eyre::eyre!("Quantity must be positive"));
-        }
+        let quantity = validate_quantity(quantity)?;
 
         // Quick liquidity check
         let available = match side {
@@ -562,7 +598,6 @@ impl OrderBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     #[test]
     fn test_add_limit_order() {
@@ -912,5 +947,52 @@ mod tests {
 
         assert_eq!(book.next_id, next_id);
         assert_eq!(book.total_ask_volume, dec!(1));
+    }
+
+    #[test]
+    fn test_volumes_stay_exact_at_the_limits() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let small = dec!(0.00000001);
+        let (big_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(100), MAX_SIDE_VOLUME - small)
+            .unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100), small)
+            .unwrap();
+        assert_eq!(book.total_ask_volume, MAX_SIDE_VOLUME);
+
+        // The side is full
+        assert!(book
+            .add_limit_order(OrderSide::Sell, dec!(100), small)
+            .is_err());
+
+        // The small order is still counted and can still fill
+        book.cancel_limit_order(big_id).unwrap();
+        assert_eq!(book.best_ask_volume(), Some(small));
+        assert!(book.execute_market_order(OrderSide::Buy, small).is_ok());
+        assert_eq!(book.total_ask_volume, dec!(0));
+    }
+
+    #[test]
+    fn test_quantity_limits() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        for quantity in [
+            dec!(0),
+            dec!(-1),
+            dec!(0.000000001),
+            MAX_SIDE_VOLUME + dec!(1),
+            Decimal::MAX,
+        ] {
+            assert!(book
+                .add_limit_order(OrderSide::Buy, dec!(100), quantity)
+                .is_err());
+            assert!(book
+                .execute_market_order(OrderSide::Sell, quantity)
+                .is_err());
+        }
+
+        // Trailing zeros are not extra precision
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(1.0000000000))
+            .is_ok());
     }
 }
