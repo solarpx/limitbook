@@ -67,6 +67,10 @@ impl Order {
 /// * `price` - The price at which the fill occurred
 /// * `taker_order_id` - The order that initiated the match (incoming order)
 /// * `maker_order_id` - The resting order that was matched against
+/// * `maker_fee` - What the maker owes for this fill, in the quote currency
+/// * `taker_fee` - What the taker owes for this fill, in the quote currency
+///
+/// Both fees are zero unless the book was made with [`crate::OrderBook::with_fees`].
 ///
 /// # Terminology
 /// * Maker: The passive order already resting in the book
@@ -106,4 +110,6 @@ pub struct Fill {
     pub price: Decimal,          // The price this fill occurred at
     pub taker_order_id: OrderId, // The incoming order
     pub maker_order_id: OrderId, // The resting order it matched with
+    pub maker_fee: Decimal,      // Owed by the resting order
+    pub taker_fee: Decimal,      // Owed by the incoming order
 }

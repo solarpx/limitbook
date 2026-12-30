@@ -1,3 +1,4 @@
+use crate::fees::FeeSchedule;
 use crate::order::{Fill, Order, OrderId, OrderSide, OrderType};
 use crate::ticks::Tick;
 
@@ -13,6 +14,9 @@ pub const MAX_QUANTITY_DECIMALS: u32 = 8;
 /// `Decimal` rounds past about 28 digits. This limit and [`MAX_QUANTITY_DECIMALS`]
 /// together keep every sum in the book exact, so cached volumes cannot drift.
 pub const MAX_SIDE_VOLUME: Decimal = dec!(100_000_000_000_000_000_000);
+
+/// The most the book's running total of fees may reach, to keep it exact.
+pub const MAX_FEES_COLLECTED: Decimal = dec!(100_000_000_000_000_000_000);
 
 // Check an incoming quantity and strip its trailing zeros
 fn validate_quantity(quantity: Decimal) -> eyre::Result<Decimal> {
@@ -120,10 +124,37 @@ pub struct OrderBook {
     // Add these to track total liquidity
     pub(crate) total_bid_volume: Decimal,
     pub(crate) total_ask_volume: Decimal,
+    pub(crate) fee_schedule: FeeSchedule,
+    pub(crate) fees_collected: Decimal, // Maker and taker fees of every fill so far
 }
 
 impl OrderBook {
+    /// Create a book that charges no fees.
     pub fn new(tick_size: Decimal) -> eyre::Result<Self> {
+        Self::with_fees(tick_size, FeeSchedule::default())
+    }
+
+    /// Create a book that charges maker and taker fees. The rates cannot change later.
+    ///
+    /// The book holds no balances: each [`Fill`] reports what both sides owe, and
+    /// [`OrderBook::fees_collected`] adds it up. Collecting it is up to the caller.
+    ///
+    /// # Example
+    /// ```
+    /// # use rust_decimal_macros::dec;
+    /// # use limitbook::{FeeSchedule, OrderBook, OrderSide};
+    /// // Maker 2 bps, taker 5 bps
+    /// let fees = FeeSchedule::new(dec!(2), dec!(5)).unwrap();
+    /// let mut book = OrderBook::with_fees(dec!(0.01), fees).unwrap();
+    ///
+    /// book.add_limit_order(OrderSide::Sell, dec!(100), dec!(10)).unwrap();
+    /// let fills = book.execute_market_order(OrderSide::Buy, dec!(10)).unwrap();
+    ///
+    /// assert_eq!(fills[0].maker_fee, dec!(0.20));
+    /// assert_eq!(fills[0].taker_fee, dec!(0.50));
+    /// assert_eq!(book.fees_collected(), dec!(0.70));
+    /// ```
+    pub fn with_fees(tick_size: Decimal, fee_schedule: FeeSchedule) -> eyre::Result<Self> {
         if tick_size <= Decimal::ZERO {
             return Err(eyre::eyre!("Tick size must be positive"));
         }
@@ -136,7 +167,66 @@ impl OrderBook {
             order_lookup: HashMap::new(),
             total_bid_volume: Decimal::ZERO,
             total_ask_volume: Decimal::ZERO,
+            fee_schedule,
+            fees_collected: Decimal::ZERO,
         })
+    }
+
+    // Make sure the fees of every fill this order would get can be worked out, so that
+    // matching cannot fail halfway. Looks at each price level once, not at each order.
+    fn check_fees(
+        &self,
+        side: OrderSide,
+        limit: Option<Decimal>,
+        quantity: Decimal,
+    ) -> eyre::Result<()> {
+        if self.fee_schedule.is_free() {
+            return Ok(());
+        }
+
+        match side {
+            OrderSide::Buy => self.check_level_fees(
+                self.asks
+                    .iter()
+                    .take_while(|(tick, _)| limit.is_none_or(|limit| tick.level() <= limit)),
+                quantity,
+            ),
+            OrderSide::Sell => self.check_level_fees(
+                self.bids
+                    .iter()
+                    .rev()
+                    .take_while(|(tick, _)| limit.is_none_or(|limit| tick.level() >= limit)),
+                quantity,
+            ),
+        }
+    }
+
+    fn check_level_fees<'a>(
+        &self,
+        levels: impl Iterator<Item = (&'a Tick, &'a Orders)>,
+        quantity: Decimal,
+    ) -> eyre::Result<()> {
+        let mut remaining_quantity = quantity;
+        let mut total = self.fees_collected;
+
+        for (tick, orders) in levels {
+            if remaining_quantity.is_zero() {
+                break;
+            }
+            let level_quantity = remaining_quantity.min(orders.total_volume);
+            let (maker_fee, taker_fee) =
+                self.fee_schedule.fees_for(tick.level(), level_quantity)?;
+
+            // Each fill rounds up on its own, adding less than one unit to each fee
+            let rounding = Decimal::from(orders.order_count) * dec!(0.00000002);
+            total += maker_fee + taker_fee + rounding;
+            if total > MAX_FEES_COLLECTED {
+                return Err(eyre::eyre!("Order could exceed the maximum total fees"));
+            }
+            remaining_quantity -= level_quantity;
+        }
+
+        Ok(())
     }
 
     // OrderId Incrementer
@@ -161,7 +251,8 @@ impl OrderBook {
     ///
     /// # Errors
     /// Returns an error, leaving the book unchanged, if the price is not a positive
-    /// multiple of the tick size or the quantity is invalid.
+    /// multiple of the tick size, the quantity is invalid, or its fees are too large
+    /// to work out exactly.
     ///
     /// # Matching Behavior
     /// 1. For Buy Orders:
@@ -230,6 +321,7 @@ impl OrderBook {
 
         // Build the tick before touching the book, so a bad price changes nothing
         let tick = Tick::new(price, self.tick_size)?;
+        self.check_fees(order_side, Some(price), quantity)?;
 
         let order_id = self.next_order_id();
         let mut fills = Vec::new();
@@ -260,13 +352,20 @@ impl OrderBook {
                             .expect("Orders empty but should have orders");
 
                         let fill_quantity = remaining_quantity.min(resting_order.quantity);
+                        let (maker_fee, taker_fee) = self
+                            .fee_schedule
+                            .fees_for(ask_price, fill_quantity)
+                            .expect("fees were checked before matching");
 
                         fills.push(Fill {
                             quantity: fill_quantity,
                             price: ask_price,
                             taker_order_id: order_id,
                             maker_order_id: resting_order.id,
+                            maker_fee,
+                            taker_fee,
                         });
+                        self.fees_collected += maker_fee + taker_fee;
 
                         remaining_quantity -= fill_quantity;
                         orders.total_volume -= fill_quantity;
@@ -309,13 +408,20 @@ impl OrderBook {
                             .expect("Orders empty but should have orders");
 
                         let fill_quantity = remaining_quantity.min(resting_order.quantity);
+                        let (maker_fee, taker_fee) = self
+                            .fee_schedule
+                            .fees_for(bid_price, fill_quantity)
+                            .expect("fees were checked before matching");
 
                         fills.push(Fill {
                             quantity: fill_quantity,
                             price: bid_price,
                             taker_order_id: order_id,
                             maker_order_id: resting_order.id,
+                            maker_fee,
+                            taker_fee,
                         });
+                        self.fees_collected += maker_fee + taker_fee;
 
                         remaining_quantity -= fill_quantity;
                         orders.total_volume -= fill_quantity;
@@ -491,6 +597,8 @@ impl OrderBook {
             return Err(eyre::eyre!("Insufficient liquidity for market order"));
         }
 
+        self.check_fees(side, None, quantity)?;
+
         let mut remaining_quantity = quantity;
         let mut fills = Vec::new();
         let market_order_id = self.next_order_id();
@@ -525,13 +633,20 @@ impl OrderBook {
                     .ok_or_else(|| eyre::eyre!("No orders at price level"))?;
 
                 let fill_quantity = remaining_quantity.min(resting_order.quantity);
+                let (maker_fee, taker_fee) = self
+                    .fee_schedule
+                    .fees_for(price_level, fill_quantity)
+                    .expect("fees were checked before matching");
 
                 fills.push(Fill {
                     quantity: fill_quantity,
                     price: price_level, // Use stored price_level instead of entry.key()
                     taker_order_id: market_order_id,
                     maker_order_id: resting_order.id,
+                    maker_fee,
+                    taker_fee,
                 });
+                self.fees_collected += maker_fee + taker_fee;
 
                 // Update quantities and totals
                 remaining_quantity -= fill_quantity;
@@ -557,6 +672,16 @@ impl OrderBook {
         }
 
         Ok(fills)
+    }
+
+    /// The fee rates this book charges
+    pub fn fee_schedule(&self) -> FeeSchedule {
+        self.fee_schedule
+    }
+
+    /// The sum of the maker and taker fees of every fill so far
+    pub fn fees_collected(&self) -> Decimal {
+        self.fees_collected
     }
 
     /// Helpers
@@ -1069,7 +1194,10 @@ mod tests {
             state % below
         };
 
-        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (maker_bps, taker_bps) = (dec!(1.75), dec!(5.25));
+        let fees = FeeSchedule::new(maker_bps, taker_bps).unwrap();
+        let mut book = OrderBook::with_fees(dec!(0.01), fees).unwrap();
+        let mut total_fees = Decimal::ZERO;
         let mut open: HashMap<OrderId, Decimal> = HashMap::new(); // Unfilled size by id
 
         for _ in 0..5_000 {
@@ -1107,6 +1235,17 @@ mod tests {
                 }
             };
 
+            // Fees match a separate calculation, and the running total matches the fills
+            for fill in &fills {
+                for (fee, bps) in [(fill.maker_fee, maker_bps), (fill.taker_fee, taker_bps)] {
+                    let exact = fill.price * fill.quantity * bps / dec!(10_000);
+                    assert!(fee >= exact && fee - exact < dec!(0.00000001));
+                    assert!(fee.scale() <= 8);
+                    total_fees += fee;
+                }
+            }
+            assert_eq!(book.fees_collected(), total_fees);
+
             // No maker ever fills for more than it has left
             for fill in &fills {
                 let left = open.get_mut(&fill.maker_order_id).unwrap();
@@ -1119,5 +1258,80 @@ mod tests {
             assert_eq!(open.len(), book.order_lookup.len());
             assert_consistent(&book);
         }
+        assert!(total_fees > Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_fees_on_every_kind_of_fill() {
+        let fees = FeeSchedule::new(dec!(2), dec!(5)).unwrap();
+        let mut book = OrderBook::with_fees(dec!(0.01), fees).unwrap();
+        let mut total = Decimal::ZERO;
+
+        // Whichever side is resting pays the maker rate
+        for (maker, taker) in [
+            (OrderSide::Sell, OrderSide::Buy),
+            (OrderSide::Buy, OrderSide::Sell),
+        ] {
+            let (_, fills) = book.add_limit_order(maker, dec!(100), dec!(20)).unwrap();
+            assert!(fills.is_empty());
+            assert_eq!(book.fees_collected(), total); // Resting is free
+
+            let (_, limit_fills) = book.add_limit_order(taker, dec!(100), dec!(10)).unwrap();
+            let market_fills = book.execute_market_order(taker, dec!(10)).unwrap();
+            for fill in limit_fills.iter().chain(&market_fills) {
+                assert_eq!(fill.maker_fee, dec!(0.20));
+                assert_eq!(fill.taker_fee, dec!(0.50));
+                total += dec!(0.70);
+            }
+            assert_eq!(book.fees_collected(), total);
+        }
+        assert_eq!(total, dec!(2.80));
+    }
+
+    #[test]
+    fn test_books_are_free_by_default() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+            .unwrap();
+        let fills = book.execute_market_order(OrderSide::Buy, dec!(1)).unwrap();
+        assert!(book.fee_schedule().is_free());
+        assert_eq!(fills[0].maker_fee, dec!(0));
+        assert_eq!(fills[0].taker_fee, dec!(0));
+        assert_eq!(book.fees_collected(), dec!(0));
+    }
+
+    #[test]
+    fn test_orders_with_impossible_fees_leave_book_unchanged() {
+        let fees = FeeSchedule::new(dec!(2), dec!(5)).unwrap();
+        let mut book = OrderBook::with_fees(dec!(1), fees).unwrap();
+        let huge = dec!(10_000_000_000_000_000_000_000_000);
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+            .unwrap();
+        book.add_limit_order(OrderSide::Sell, huge, dec!(1))
+            .unwrap();
+        let next_id = book.next_id;
+
+        // Both would fill at 100 and then reach the huge price
+        assert!(book.execute_market_order(OrderSide::Buy, dec!(2)).is_err());
+        assert!(book.add_limit_order(OrderSide::Buy, huge, dec!(2)).is_err());
+        assert_eq!(book.next_id, next_id);
+        assert_eq!(book.total_ask_volume, dec!(2));
+        assert_eq!(book.fees_collected(), dec!(0));
+
+        // An order that stops before the huge price is not affected by it
+        assert!(book.execute_market_order(OrderSide::Buy, dec!(1)).is_ok());
+    }
+
+    #[test]
+    fn test_total_fees_are_bounded() {
+        let fees = FeeSchedule::new(dec!(2), dec!(5)).unwrap();
+        let mut book = OrderBook::with_fees(dec!(1), fees).unwrap();
+        book.fees_collected = MAX_FEES_COLLECTED - dec!(0.5);
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(20))
+            .unwrap();
+
+        assert!(book.execute_market_order(OrderSide::Buy, dec!(10)).is_err());
+        assert!(book.execute_market_order(OrderSide::Buy, dec!(5)).is_ok());
+        assert_eq!(book.fees_collected(), MAX_FEES_COLLECTED - dec!(0.15));
     }
 }

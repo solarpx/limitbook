@@ -1,10 +1,14 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
-use limitbook::{OrderBook, OrderSide};
+use limitbook::{FeeSchedule, OrderBook, OrderSide};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 fn setup_book_with_depth(depth: u32, orders_per_level: u32) -> OrderBook {
-    let mut book = OrderBook::new(dec!(0.01)).expect("tick spacing must be positive");
+    setup_book_with_fees(depth, orders_per_level, FeeSchedule::default())
+}
+
+fn setup_book_with_fees(depth: u32, orders_per_level: u32, fees: FeeSchedule) -> OrderBook {
+    let mut book = OrderBook::with_fees(dec!(0.01), fees).expect("tick spacing must be positive");
 
     // Add asks starting at 100.00
     for i in 0..depth {
@@ -73,10 +77,45 @@ fn benchmark_limit_order_with_cross(c: &mut Criterion) {
     });
 }
 
+fn benchmark_limit_order_with_cross_and_fees(c: &mut Criterion) {
+    let fees = FeeSchedule::new(dec!(2), dec!(5)).expect("invalid fee rates");
+    c.bench_function("add_limit_order_with_cross_and_fees", |b| {
+        b.iter_batched_ref(
+            || setup_book_with_fees(100, 10, fees),
+            |book| {
+                let (id, fills) = book
+                    .add_limit_order(
+                        black_box(OrderSide::Buy),
+                        black_box(dec!(100.02)), // Will cross
+                        black_box(dec!(1.0)),
+                    )
+                    .expect("invalid order");
+                assert_eq!(fills.len(), 1);
+                (id, fills)
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
 fn benchmark_market_order(c: &mut Criterion) {
     c.bench_function("execute_market_order_5_fills", |b| {
         b.iter_batched_ref(
             || setup_book_with_depth(100, 10),
+            |book| {
+                book.execute_market_order(black_box(OrderSide::Buy), black_box(dec!(5.0)))
+                    .expect("not enough liquidity")
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+fn benchmark_market_order_with_fees(c: &mut Criterion) {
+    let fees = FeeSchedule::new(dec!(2), dec!(5)).expect("invalid fee rates");
+    c.bench_function("execute_market_order_5_fills_with_fees", |b| {
+        b.iter_batched_ref(
+            || setup_book_with_fees(100, 10, fees),
             |book| {
                 book.execute_market_order(black_box(OrderSide::Buy), black_box(dec!(5.0)))
                     .expect("not enough liquidity")
@@ -108,7 +147,9 @@ criterion_group!(
     benches,
     benchmark_limit_order_no_cross,
     benchmark_limit_order_with_cross,
+    benchmark_limit_order_with_cross_and_fees,
     benchmark_market_order,
+    benchmark_market_order_with_fees,
     benchmark_cancel_order
 );
 criterion_main!(benches);
