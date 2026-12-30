@@ -28,10 +28,11 @@ pub enum OrderSide {
 /// the data structure.
 ///
 /// # Fields
-/// All fields are immutable after creation to maintain order integrity.
+/// `quantity` is what is still open: the book reduces it on each partial fill.
+/// The other fields never change after creation.
 pub struct Order {
     pub id: OrderId,           // Unique identifier
-    pub quantity: Decimal,     // Size of order
+    pub quantity: Decimal,     // Open (unfilled) size
     pub order_type: OrderType, // Limit/Market
     pub order_side: OrderSide, // Buy/Sell
 }

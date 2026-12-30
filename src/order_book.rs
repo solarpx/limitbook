@@ -221,7 +221,8 @@ impl OrderBook {
                         orders.total_volume -= fill_quantity;
                         self.total_ask_volume -= fill_quantity;
 
-                        if fill_quantity == resting_order.quantity {
+                        resting_order.quantity -= fill_quantity;
+                        if resting_order.quantity.is_zero() {
                             let removed_order = orders.orders.pop_front().unwrap();
                             orders.order_count -= 1;
                             self.order_lookup.remove(&removed_order.id);
@@ -269,7 +270,8 @@ impl OrderBook {
                         orders.total_volume -= fill_quantity;
                         self.total_bid_volume -= fill_quantity;
 
-                        if fill_quantity == resting_order.quantity {
+                        resting_order.quantity -= fill_quantity;
+                        if resting_order.quantity.is_zero() {
                             let removed_order = orders.orders.pop_front().unwrap();
                             orders.order_count -= 1;
                             self.order_lookup.remove(&removed_order.id);
@@ -488,7 +490,8 @@ impl OrderBook {
                 }
 
                 // Remove filled order from lookup and book
-                if fill_quantity == resting_order.quantity {
+                resting_order.quantity -= fill_quantity;
+                if resting_order.quantity.is_zero() {
                     let removed_order = orders.orders.pop_front().unwrap();
                     orders.order_count -= 1;
                     self.order_lookup.remove(&removed_order.id);
@@ -799,5 +802,48 @@ mod tests {
         let (bid, ask) = book.best_prices();
         assert_eq!(bid, Some(dec!(100.00)));
         assert_eq!(ask, Some(dec!(101.00)));
+    }
+
+    #[test]
+    fn test_partial_fills_reduce_resting_order() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (sell_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(100), dec!(10))
+            .unwrap();
+
+        // Limit buy takes 6, market buy takes 1: 3 left
+        book.add_limit_order(OrderSide::Buy, dec!(100), dec!(6))
+            .unwrap();
+        book.execute_market_order(OrderSide::Buy, dec!(1)).unwrap();
+        assert_eq!(book.best_ask_volume(), Some(dec!(3)));
+
+        // Only the 3 that are left can fill; the other 3 rest as a bid
+        let (_, fills) = book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(6))
+            .unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].quantity, dec!(3));
+        assert_eq!(book.best_ask(), None);
+        assert_eq!(book.total_ask_volume, dec!(0));
+        assert_eq!(book.total_bid_volume, dec!(3));
+        assert!(book.cancel_limit_order(sell_id).is_err());
+    }
+
+    #[test]
+    fn test_partial_fills_reduce_resting_bid_and_cancel() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (buy_id, _) = book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(10))
+            .unwrap();
+
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(4))
+            .unwrap();
+        book.execute_market_order(OrderSide::Sell, dec!(4)).unwrap();
+        assert_eq!(book.best_bid_volume(), Some(dec!(2)));
+
+        // Cancelling removes only the open quantity
+        book.cancel_limit_order(buy_id).unwrap();
+        assert_eq!(book.total_bid_volume, dec!(0));
+        assert!(book.bids.is_empty());
     }
 }
