@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use limitbook::{OrderBook, OrderSide};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -33,53 +33,75 @@ fn setup_book_with_depth(depth: u32, orders_per_level: u32) -> OrderBook {
     book
 }
 
-fn benchmark_limit_order_no_cross(c: &mut Criterion) {
-    let mut book = setup_book_with_depth(100, 10); // 1000 orders on each side
+// Every benchmark gets a fresh book for each iteration, built outside the timing, and
+// unwraps its result. Reusing one book would soon drain it and time the error path.
 
+fn benchmark_limit_order_no_cross(c: &mut Criterion) {
     c.bench_function("add_limit_order_no_cross", |b| {
-        b.iter(|| {
-            book.add_limit_order(
-                black_box(OrderSide::Buy),
-                black_box(dec!(99.98)),
-                black_box(dec!(1.0)),
-            )
-            .expect("invalid order")
-        })
+        b.iter_batched_ref(
+            || setup_book_with_depth(100, 10), // 1000 orders on each side
+            |book| {
+                book.add_limit_order(
+                    black_box(OrderSide::Buy),
+                    black_box(dec!(99.98)),
+                    black_box(dec!(1.0)),
+                )
+                .expect("invalid order")
+            },
+            BatchSize::SmallInput,
+        )
     });
 }
 
 fn benchmark_limit_order_with_cross(c: &mut Criterion) {
-    let mut book = setup_book_with_depth(100, 10);
-
     c.bench_function("add_limit_order_with_cross", |b| {
-        b.iter(|| {
-            book.add_limit_order(
-                black_box(OrderSide::Buy),
-                black_box(dec!(100.02)), // Will cross
-                black_box(dec!(1.0)),
-            )
-            .expect("invalid order")
-        })
+        b.iter_batched_ref(
+            || setup_book_with_depth(100, 10),
+            |book| {
+                let (id, fills) = book
+                    .add_limit_order(
+                        black_box(OrderSide::Buy),
+                        black_box(dec!(100.02)), // Will cross
+                        black_box(dec!(1.0)),
+                    )
+                    .expect("invalid order");
+                assert_eq!(fills.len(), 1);
+                (id, fills)
+            },
+            BatchSize::SmallInput,
+        )
     });
 }
 
 fn benchmark_market_order(c: &mut Criterion) {
-    let mut book = setup_book_with_depth(100, 10);
-
-    c.bench_function("execute_market_order", |b| {
-        b.iter(|| book.execute_market_order(black_box(OrderSide::Buy), black_box(dec!(5.0))))
+    c.bench_function("execute_market_order_5_fills", |b| {
+        b.iter_batched_ref(
+            || setup_book_with_depth(100, 10),
+            |book| {
+                book.execute_market_order(black_box(OrderSide::Buy), black_box(dec!(5.0)))
+                    .expect("not enough liquidity")
+            },
+            BatchSize::SmallInput,
+        )
     });
 }
 
 fn benchmark_cancel_order(c: &mut Criterion) {
-    let mut book = setup_book_with_depth(100, 10);
-    let (order_id, _) = book
-        .add_limit_order(OrderSide::Buy, dec!(99.98), dec!(1.0))
-        .expect("invalid order");
-
-    c.bench_function("cancel_limit_order", |b| {
-        b.iter(|| book.cancel_limit_order(black_box(order_id)))
-    });
+    // The middle of a level's queue is the slowest place to cancel from
+    for (depth, orders_per_level) in [(100, 10), (1, 1000)] {
+        let name = format!("cancel_limit_order_middle_of_{orders_per_level}");
+        c.bench_function(&name, |b| {
+            b.iter_batched_ref(
+                || setup_book_with_depth(depth, orders_per_level),
+                |book| {
+                    // Ids start at 0 with the best ask level
+                    book.cancel_limit_order(black_box(u64::from(orders_per_level / 2)))
+                        .expect("order not found")
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
 }
 
 criterion_group!(
