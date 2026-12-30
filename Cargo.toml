@@ -4,7 +4,6 @@ version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = 'https://github.com/solarpx/limitbook'
-homepage = 'https://github.com/solarpx/limitbook'
 categories = ['finance', 'algorithms', 'cryptography::cryptocurrencies']
 keywords = [
     'trading',
