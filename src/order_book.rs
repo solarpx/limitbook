@@ -2,7 +2,37 @@ use crate::order::{Fill, Order, OrderId, OrderSide, OrderType};
 use crate::ticks::Tick;
 
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// The most decimal places an order quantity may have.
+pub const MAX_QUANTITY_DECIMALS: u32 = 8;
+
+/// The largest single quantity, and the most volume one side of the book may hold.
+///
+/// `Decimal` rounds past about 28 digits. This limit and [`MAX_QUANTITY_DECIMALS`]
+/// together keep every sum in the book exact, so cached volumes cannot drift.
+pub const MAX_SIDE_VOLUME: Decimal = dec!(100_000_000_000_000_000_000);
+
+// Check an incoming quantity and strip its trailing zeros
+fn validate_quantity(quantity: Decimal) -> eyre::Result<Decimal> {
+    if quantity <= Decimal::ZERO {
+        return Err(eyre::eyre!("Quantity must be positive"));
+    }
+
+    if quantity > MAX_SIDE_VOLUME {
+        return Err(eyre::eyre!("Quantity must be at most {MAX_SIDE_VOLUME}"));
+    }
+
+    let quantity = quantity.normalize();
+    if quantity.scale() > MAX_QUANTITY_DECIMALS {
+        return Err(eyre::eyre!(
+            "Quantity must have at most {MAX_QUANTITY_DECIMALS} decimal places"
+        ));
+    }
+
+    Ok(quantity)
+}
 
 // Orders structure with useful metadata
 pub struct Orders {
@@ -27,7 +57,11 @@ impl Orders {
     }
 
     fn remove_order(&mut self, order_id: OrderId) -> eyre::Result<Order> {
-        if let Some(pos) = self.orders.iter().position(|order| order.id == order_id) {
+        // Ids only go up and orders join at the back, so the queue is sorted by id
+        if let Ok(pos) = self
+            .orders
+            .binary_search_by_key(&order_id, |order| order.id)
+        {
             let order = self.orders.remove(pos).unwrap();
             self.total_volume -= order.quantity;
             self.order_count -= 1;
@@ -45,7 +79,9 @@ impl Orders {
 ///
 /// # Performance
 /// - Price levels: O(log n) lookup using BTreeMap
-/// - Order lookup: O(1) using HashMap
+/// - Order lookup: O(1) to the price level using HashMap
+/// - Cancel: O(log k) search in a level of k orders, then a shift of the shorter part
+///   of its queue
 /// - Time priority: O(1) using VecDeque
 /// - Volume tracking: O(1) using cached totals
 ///
@@ -114,13 +150,18 @@ impl OrderBook {
     ///
     /// # Arguments
     /// * `order_side` - Buy or Sell
-    /// * `price` - Limit price for the order
-    /// * `quantity` - Size of the order
+    /// * `price` - Limit price for the order; must be a positive multiple of the tick size
+    /// * `quantity` - Size of the order; positive, with at most [`MAX_QUANTITY_DECIMALS`]
+    ///   decimal places, and its side may hold at most [`MAX_SIDE_VOLUME`]
     ///
     /// # Returns
     /// Returns a tuple of:
     /// * `OrderId` - Unique identifier for the order (always generated, even for immediate fills)
     /// * `Vec<Fill>` - Any fills that occurred during matching
+    ///
+    /// # Errors
+    /// Returns an error, leaving the book unchanged, if the price is not a positive
+    /// multiple of the tick size or the quantity is invalid.
     ///
     /// # Matching Behavior
     /// 1. For Buy Orders:
@@ -176,9 +217,19 @@ impl OrderBook {
             return Err(eyre::eyre!("Price must be positive"));
         }
 
-        if quantity <= Decimal::ZERO {
-            return Err(eyre::eyre!("Quantity must be positive"));
+        let quantity = validate_quantity(quantity)?;
+
+        // The whole order may have to rest, so its side needs room for all of it
+        let side_volume = match order_side {
+            OrderSide::Buy => self.total_bid_volume,
+            OrderSide::Sell => self.total_ask_volume,
+        };
+        if side_volume + quantity > MAX_SIDE_VOLUME {
+            return Err(eyre::eyre!("Order would exceed the maximum side volume"));
         }
+
+        // Build the tick before touching the book, so a bad price changes nothing
+        let tick = Tick::new(price, self.tick_size)?;
 
         let order_id = self.next_order_id();
         let mut fills = Vec::new();
@@ -221,7 +272,8 @@ impl OrderBook {
                         orders.total_volume -= fill_quantity;
                         self.total_ask_volume -= fill_quantity;
 
-                        if fill_quantity == resting_order.quantity {
+                        resting_order.quantity -= fill_quantity;
+                        if resting_order.quantity.is_zero() {
                             let removed_order = orders.orders.pop_front().unwrap();
                             orders.order_count -= 1;
                             self.order_lookup.remove(&removed_order.id);
@@ -269,7 +321,8 @@ impl OrderBook {
                         orders.total_volume -= fill_quantity;
                         self.total_bid_volume -= fill_quantity;
 
-                        if fill_quantity == resting_order.quantity {
+                        resting_order.quantity -= fill_quantity;
+                        if resting_order.quantity.is_zero() {
                             let removed_order = orders.orders.pop_front().unwrap();
                             orders.order_count -= 1;
                             self.order_lookup.remove(&removed_order.id);
@@ -286,7 +339,6 @@ impl OrderBook {
 
         // If we have remaining quantity, add it to the book
         if remaining_quantity > Decimal::ZERO {
-            let tick = Tick::new(price, self.tick_size).expect("invalid tick");
             match order_side {
                 OrderSide::Buy => {
                     self.total_bid_volume += remaining_quantity;
@@ -427,7 +479,9 @@ impl OrderBook {
         side: OrderSide,
         quantity: Decimal,
     ) -> eyre::Result<Vec<Fill>> {
-        // Quick liquidity check first
+        let quantity = validate_quantity(quantity)?;
+
+        // Quick liquidity check
         let available = match side {
             OrderSide::Buy => self.total_ask_volume,
             OrderSide::Sell => self.total_bid_volume,
@@ -488,7 +542,8 @@ impl OrderBook {
                 }
 
                 // Remove filled order from lookup and book
-                if fill_quantity == resting_order.quantity {
+                resting_order.quantity -= fill_quantity;
+                if resting_order.quantity.is_zero() {
                     let removed_order = orders.orders.pop_front().unwrap();
                     orders.order_count -= 1;
                     self.order_lookup.remove(&removed_order.id);
@@ -549,7 +604,6 @@ impl OrderBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     #[test]
     fn test_add_limit_order() {
@@ -799,5 +853,271 @@ mod tests {
         let (bid, ask) = book.best_prices();
         assert_eq!(bid, Some(dec!(100.00)));
         assert_eq!(ask, Some(dec!(101.00)));
+    }
+
+    #[test]
+    fn test_partial_fills_reduce_resting_order() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (sell_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(100), dec!(10))
+            .unwrap();
+
+        // Limit buy takes 6, market buy takes 1: 3 left
+        book.add_limit_order(OrderSide::Buy, dec!(100), dec!(6))
+            .unwrap();
+        book.execute_market_order(OrderSide::Buy, dec!(1)).unwrap();
+        assert_eq!(book.best_ask_volume(), Some(dec!(3)));
+
+        // Only the 3 that are left can fill; the other 3 rest as a bid
+        let (_, fills) = book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(6))
+            .unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].quantity, dec!(3));
+        assert_eq!(book.best_ask(), None);
+        assert_eq!(book.total_ask_volume, dec!(0));
+        assert_eq!(book.total_bid_volume, dec!(3));
+        assert!(book.cancel_limit_order(sell_id).is_err());
+    }
+
+    #[test]
+    fn test_partial_fills_reduce_resting_bid_and_cancel() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let (buy_id, _) = book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(10))
+            .unwrap();
+
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(4))
+            .unwrap();
+        book.execute_market_order(OrderSide::Sell, dec!(4)).unwrap();
+        assert_eq!(book.best_bid_volume(), Some(dec!(2)));
+
+        // Cancelling removes only the open quantity
+        book.cancel_limit_order(buy_id).unwrap();
+        assert_eq!(book.total_bid_volume, dec!(0));
+        assert!(book.bids.is_empty());
+    }
+
+    #[test]
+    fn test_rejected_extreme_price_leaves_book_unchanged() {
+        let mut book = OrderBook::new(dec!(0.03)).unwrap();
+        let (sell_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(99), dec!(1))
+            .unwrap();
+        let next_id = book.next_id;
+
+        let price = Decimal::MAX - dec!(1);
+        assert!(book
+            .add_limit_order(OrderSide::Buy, price, dec!(2))
+            .is_err());
+
+        assert_eq!(book.best_ask_volume(), Some(dec!(1)));
+        assert!(book.order_lookup.contains_key(&sell_id));
+        assert_eq!(book.next_id, next_id);
+    }
+
+    #[test]
+    fn test_off_tick_orders_are_rejected() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100.01), dec!(1))
+            .unwrap();
+        book.add_limit_order(OrderSide::Buy, dec!(100.00), dec!(1))
+            .unwrap();
+
+        // Rounding these used to lock the book: best bid equal to best ask
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100.006), dec!(1))
+            .is_err());
+        assert!(book
+            .add_limit_order(OrderSide::Sell, dec!(100.004), dec!(1))
+            .is_err());
+        // Off-tick prices are rejected even when they would cross
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100.015), dec!(1))
+            .is_err());
+
+        assert_eq!(book.spread(), Some(dec!(0.01)));
+        assert_eq!(book.order_lookup.len(), 2);
+    }
+
+    #[test]
+    fn test_market_order_rejects_non_positive_quantity() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+            .unwrap();
+        let next_id = book.next_id;
+
+        for quantity in [dec!(0), dec!(-5)] {
+            assert!(book.execute_market_order(OrderSide::Buy, quantity).is_err());
+        }
+
+        assert_eq!(book.next_id, next_id);
+        assert_eq!(book.total_ask_volume, dec!(1));
+    }
+
+    #[test]
+    fn test_volumes_stay_exact_at_the_limits() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let small = dec!(0.00000001);
+        let (big_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(100), MAX_SIDE_VOLUME - small)
+            .unwrap();
+        book.add_limit_order(OrderSide::Sell, dec!(100), small)
+            .unwrap();
+        assert_eq!(book.total_ask_volume, MAX_SIDE_VOLUME);
+
+        // The side is full
+        assert!(book
+            .add_limit_order(OrderSide::Sell, dec!(100), small)
+            .is_err());
+
+        // The small order is still counted and can still fill
+        book.cancel_limit_order(big_id).unwrap();
+        assert_eq!(book.best_ask_volume(), Some(small));
+        assert!(book.execute_market_order(OrderSide::Buy, small).is_ok());
+        assert_eq!(book.total_ask_volume, dec!(0));
+    }
+
+    #[test]
+    fn test_quantity_limits() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        for quantity in [
+            dec!(0),
+            dec!(-1),
+            dec!(0.000000001),
+            MAX_SIDE_VOLUME + dec!(1),
+            Decimal::MAX,
+        ] {
+            assert!(book
+                .add_limit_order(OrderSide::Buy, dec!(100), quantity)
+                .is_err());
+            assert!(book
+                .execute_market_order(OrderSide::Sell, quantity)
+                .is_err());
+        }
+
+        // Trailing zeros are not extra precision
+        assert!(book
+            .add_limit_order(OrderSide::Buy, dec!(100), dec!(1.0000000000))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_cancel_anywhere_in_a_level() {
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        // Bids in between leave gaps in the ids of the ask level
+        let mut ids = Vec::new();
+        for _ in 0..7 {
+            let (id, _) = book
+                .add_limit_order(OrderSide::Sell, dec!(100), dec!(1))
+                .unwrap();
+            ids.push(id);
+            book.add_limit_order(OrderSide::Buy, dec!(99), dec!(1))
+                .unwrap();
+        }
+
+        // Front, middle and back
+        for id in [ids[0], ids[3], ids[6]] {
+            book.cancel_limit_order(id).unwrap();
+            assert!(book.cancel_limit_order(id).is_err());
+        }
+
+        // The rest keep their time priority
+        let fills = book.execute_market_order(OrderSide::Buy, dec!(4)).unwrap();
+        let makers: Vec<_> = fills.iter().map(|fill| fill.maker_order_id).collect();
+        assert_eq!(makers, [ids[1], ids[2], ids[4], ids[5]]);
+    }
+
+    // Recompute everything the book caches from the resting orders themselves
+    fn assert_consistent(book: &OrderBook) {
+        let mut resting = 0;
+        for (side, levels, total) in [
+            (OrderSide::Buy, &book.bids, book.total_bid_volume),
+            (OrderSide::Sell, &book.asks, book.total_ask_volume),
+        ] {
+            let mut side_volume = Decimal::ZERO;
+            for (tick, level) in levels {
+                let volume: Decimal = level.orders.iter().map(|order| order.quantity).sum();
+                assert!(!level.orders.is_empty());
+                assert_eq!(level.order_count, level.orders.len());
+                assert_eq!(level.total_volume, volume);
+                for order in &level.orders {
+                    assert!(order.quantity > Decimal::ZERO);
+                    let (found_side, found_tick) = &book.order_lookup[&order.id];
+                    assert_eq!(*found_side, side);
+                    assert_eq!(found_tick.level(), tick.level());
+                }
+                side_volume += volume;
+                resting += level.orders.len();
+            }
+            assert_eq!(total, side_volume);
+        }
+        assert_eq!(book.order_lookup.len(), resting);
+        if let Some(spread) = book.spread() {
+            assert!(spread > Decimal::ZERO, "book is locked or crossed");
+        }
+    }
+
+    #[test]
+    fn test_random_orders_keep_the_book_consistent() {
+        // Small fixed-seed generator (xorshift), so a failure repeats
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+
+        let mut book = OrderBook::new(dec!(0.01)).unwrap();
+        let mut open: HashMap<OrderId, Decimal> = HashMap::new(); // Unfilled size by id
+
+        for _ in 0..5_000 {
+            let side = if random(2) == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let quantity = Decimal::new(random(5_000) as i64 + 1, 3);
+
+            let fills = match random(10) {
+                0..=5 => {
+                    let price = Decimal::new(9_990 + random(21) as i64, 2);
+                    let (id, fills) = book.add_limit_order(side, price, quantity).unwrap();
+                    let filled: Decimal = fills.iter().map(|fill| fill.quantity).sum();
+                    for fill in &fills {
+                        match side {
+                            OrderSide::Buy => assert!(fill.price <= price),
+                            OrderSide::Sell => assert!(fill.price >= price),
+                        }
+                    }
+                    if filled < quantity {
+                        open.insert(id, quantity - filled);
+                    }
+                    fills
+                }
+                6..=7 => book
+                    .execute_market_order(side, quantity)
+                    .unwrap_or_default(),
+                _ => {
+                    let id = random(book.next_id + 1);
+                    let cancelled = book.cancel_limit_order(id).is_ok();
+                    assert_eq!(cancelled, open.remove(&id).is_some());
+                    Vec::new()
+                }
+            };
+
+            // No maker ever fills for more than it has left
+            for fill in &fills {
+                let left = open.get_mut(&fill.maker_order_id).unwrap();
+                *left -= fill.quantity;
+                assert!(*left >= Decimal::ZERO);
+                if left.is_zero() {
+                    open.remove(&fill.maker_order_id);
+                }
+            }
+            assert_eq!(open.len(), book.order_lookup.len());
+            assert_consistent(&book);
+        }
     }
 }
