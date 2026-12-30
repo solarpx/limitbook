@@ -180,6 +180,9 @@ impl OrderBook {
             return Err(eyre::eyre!("Quantity must be positive"));
         }
 
+        // Build the tick before touching the book, so a bad price changes nothing
+        let tick = Tick::new(price, self.tick_size)?;
+
         let order_id = self.next_order_id();
         let mut fills = Vec::new();
         let mut remaining_quantity = quantity;
@@ -288,7 +291,6 @@ impl OrderBook {
 
         // If we have remaining quantity, add it to the book
         if remaining_quantity > Decimal::ZERO {
-            let tick = Tick::new(price, self.tick_size).expect("invalid tick");
             match order_side {
                 OrderSide::Buy => {
                     self.total_bid_volume += remaining_quantity;
@@ -845,5 +847,23 @@ mod tests {
         book.cancel_limit_order(buy_id).unwrap();
         assert_eq!(book.total_bid_volume, dec!(0));
         assert!(book.bids.is_empty());
+    }
+
+    #[test]
+    fn test_rejected_extreme_price_leaves_book_unchanged() {
+        let mut book = OrderBook::new(dec!(0.03)).unwrap();
+        let (sell_id, _) = book
+            .add_limit_order(OrderSide::Sell, dec!(99), dec!(1))
+            .unwrap();
+        let next_id = book.next_id;
+
+        let price = Decimal::MAX - dec!(1);
+        assert!(book
+            .add_limit_order(OrderSide::Buy, price, dec!(2))
+            .is_err());
+
+        assert_eq!(book.best_ask_volume(), Some(dec!(1)));
+        assert!(book.order_lookup.contains_key(&sell_id));
+        assert_eq!(book.next_id, next_id);
     }
 }

@@ -39,7 +39,7 @@ impl Tick {
             return Err(eyre::eyre!("Tick size must be positive"));
         }
 
-        let normalized = Self::normalize(price, tick_size);
+        let normalized = Self::normalize(price, tick_size)?;
         Ok(Self {
             level: normalized,
             tick_size,
@@ -47,8 +47,11 @@ impl Tick {
     }
 
     // Static method to handle normalization
-    fn normalize(price: Decimal, tick_size: Decimal) -> Decimal {
-        (price / tick_size).round() * tick_size
+    fn normalize(price: Decimal, tick_size: Decimal) -> eyre::Result<Decimal> {
+        price
+            .checked_div(tick_size)
+            .and_then(|ticks| ticks.round().checked_mul(tick_size))
+            .ok_or_else(|| eyre::eyre!("Price out of range for tick size"))
     }
 
     pub fn level(&self) -> Decimal {
