@@ -225,12 +225,12 @@ Measured on an Apple M2, as criterion's estimate and its confidence interval:
 
 | Operation | Time | Interval |
 |---|---|---|
-| Limit order, no cross | ~144 ns | 140-149 ns |
-| Limit order, one fill | ~150 ns | 144-158 ns |
-| Limit order, one fill, with fees | ~319 ns | 312-326 ns |
-| Market order, five fills | ~423 ns | 415-431 ns |
-| Market order, five fills, with fees | ~765 ns | 751-781 ns |
-| Cancel, 10 orders at the level | ~107 ns | 105-109 ns |
-| Cancel, 1,000 orders at the level | ~433 ns | 427-440 ns |
+| Limit order, no cross | ~152 ns | 147-157 ns |
+| Limit order, one fill | ~162 ns | 155-170 ns |
+| Limit order, one fill, with fees | ~335 ns | 320-351 ns |
+| Market order, five fills | ~501 ns | 461-547 ns |
+| Market order, five fills, with fees | ~786 ns | 772-805 ns |
+| Cancel, 10 orders at the level | ~130 ns | 115-151 ns |
+| Cancel, 1,000 orders at the level | ~491 ns | 455-528 ns |
 
-These come from short runs (3 seconds each), so treat them as approximate. Real-world performance varies with order book depth, market conditions and system load.
+These all come from a single run, so treat them as approximate. Real-world performance varies with order book depth, market conditions and system load.
